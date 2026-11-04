@@ -1,0 +1,679 @@
+#!/usr/bin/env bash
+# Generated file - DO NOT EDIT DIRECTLY. Edit src/*.sh or harnesses/* and run `make`.
+set -euo pipefail
+
+# Default paths and configuration
+XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+DATA_DIR="$XDG_DATA_HOME/agent-sandbox"
+WORKTREES_DIR="$DATA_DIR/worktrees"
+DEFAULT_HARNESS="${AGENT_SANDBOX_HARNESS:-agy}"
+
+AVAILABLE_HARNESSES=(agy pi)
+
+load_harness() {
+    local name="$1"
+    HARNESS_LOGIN_CMD=()
+    HARNESS_RUN_CMD=()
+    HARNESS_SECRET_ENVS=()
+    HARNESS_CREDENTIALS=()
+    case "$name" in
+        agy)
+            HARNESS="agy"
+            # Harness configuration for Google Antigravity CLI (agy)
+            HARNESS_DESCRIPTION="Google Antigravity CLI (agy)"
+            HARNESS_LOGIN_CMD=(agy)
+            HARNESS_RUN_CMD=(agy --dangerously-skip-permissions)
+            HARNESS_SECRET_ENVS=()
+            HARNESS_CREDENTIALS=()
+            ;;
+        pi)
+            HARNESS="pi"
+            # Harness configuration for Pi coding agent (pi)
+            HARNESS_DESCRIPTION="Pi coding agent (@earendil-works/pi-coding-agent)"
+            HARNESS_LOGIN_CMD=()
+            HARNESS_RUN_CMD=(pi)
+            HARNESS_SECRET_ENVS=()
+            HARNESS_CREDENTIALS=(
+                "OPENROUTER_API_KEY=OPENROUTER_API_KEY@openrouter.ai"
+                "ANTHROPIC_API_KEY=ANTHROPIC_API_KEY@api.anthropic.com"
+                "OPENAI_API_KEY=OPENAI_API_KEY@api.openai.com"
+            )
+            ;;
+        *)
+            echo "Error: Unknown harness '$name'. Available harnesses: ${AVAILABLE_HARNESSES[*]}" >&2
+            return 1
+            ;;
+    esac
+    PACK_BASE="$DATA_DIR/$HARNESS"
+    PACK_FILE="$DATA_DIR/${HARNESS}.smolmachine"
+}
+
+emit_dockerfile() {
+    local name="${1:-$HARNESS}"
+    case "$name" in
+        agy)
+            cat <<'EOF'
+FROM debian:bookworm-slim
+
+ARG UID
+ARG GID
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    ripgrep \
+    fd-find \
+    jq \
+    less \
+    procps \
+    build-essential \
+    && ln -s /usr/bin/fdfind /usr/local/bin/fd \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+
+RUN curl -fsSL https://antigravity.google/cli/install.sh | bash \
+    && install -m 0755 /root/.local/bin/agy /usr/local/bin/agy
+
+RUN groupadd --gid ${GID} sandbox \
+    && useradd --uid ${UID} --gid sandbox --create-home -s /bin/bash sandbox \
+    && install -d -m 0775 -o sandbox -g sandbox /workspace
+
+USER sandbox
+ENV UV_PROJECT_ENVIRONMENT=/home/sandbox/.venv
+WORKDIR /workspace
+EOF
+            ;;
+        pi)
+            cat <<'EOF'
+FROM debian:bookworm-slim
+
+ARG UID
+ARG GID
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    ripgrep \
+    fd-find \
+    jq \
+    less \
+    procps \
+    build-essential \
+    && ln -s /usr/bin/fdfind /usr/local/bin/fd \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+COPY --from=node:26-bookworm-slim /usr/local/ /usr/local/
+
+RUN npm install -g --ignore-scripts @earendil-works/pi-coding-agent \
+    && npm cache clean --force
+
+RUN groupadd --gid ${GID} sandbox \
+    && useradd --uid ${UID} --gid sandbox --create-home -s /bin/bash sandbox \
+    && install -d -m 0775 -o sandbox -g sandbox /workspace
+
+USER sandbox
+ENV UV_PROJECT_ENVIRONMENT=/home/sandbox/.venv
+WORKDIR /workspace
+EOF
+            ;;
+        *)
+            echo "Error: No Dockerfile found for harness '$name'" >&2
+            return 1
+            ;;
+    esac
+}
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [--harness <name>] <command> [options] [-- <command...>]
+
+Commands:
+  pack        Build embedded Dockerfile, optionally log in interactively, and save packed machine
+  run         Run harness with the current directory mounted RW at /workspace
+  cow         Create a new git worktree and run harness on a CoW (:staged) mount
+  harnesses   List available embedded harnesses
+
+Global Options:
+  -H, --harness <name>  Harness to use (default: $DEFAULT_HARNESS, env: AGENT_SANDBOX_HARNESS)
+                        Available: ${AVAILABLE_HARNESSES[*]}
+
+Run '$(basename "$0") <command> --help' for command-specific options.
+EOF
+}
+
+cmd_harnesses() {
+    echo "Available harnesses (default: $DEFAULT_HARNESS):"
+    local h
+    for h in "${AVAILABLE_HARNESSES[@]}"; do
+        load_harness "$h"
+        local marker=" "
+        [[ "$h" == "$DEFAULT_HARNESS" ]] && marker="*"
+        printf " %s %-12s %s (pack: %s)\n" "$marker" "$h" "$HARNESS_DESCRIPTION" "$PACK_FILE"
+    done
+}
+
+append_harness_secret_args() {
+    local -n _out_args="$1"
+    local entry var_name host_var
+    for entry in "${HARNESS_SECRET_ENVS[@]}"; do
+        if [[ "$entry" == *=* ]]; then
+            var_name="${entry%%=*}"
+            host_var="${entry#*=}"
+        else
+            var_name="$entry"
+            host_var="$entry"
+        fi
+        if [[ -n "${!host_var:-}" ]]; then
+            _out_args+=(--secret-env "${var_name}=${host_var}")
+        fi
+    done
+
+    local cred_name
+    for entry in "${HARNESS_CREDENTIALS[@]}"; do
+        cred_name="${entry%%=*}"
+        if [[ -n "${!cred_name:-}" ]]; then
+            _out_args+=(--credential "$entry")
+        fi
+    done
+}
+
+random_id() {
+    LC_ALL=C tr -dc 'a-f0-9' </dev/urandom | head -c 6 || printf '%06x' "$$"
+}
+
+slugify() {
+    printf '%s' "$1" | tr -cs 'a-zA-Z0-9._-' '-' | sed 's/^-*//; s/-*$//'
+}
+
+pack_usage() {
+    cat <<EOF
+Usage: $(basename "$0") pack [options] [-- <login-command...>]
+
+Options:
+  -H, --harness <name>  Harness to pack (default: $HARNESS)
+  -o, --output <path>   Output base path for pack (default: $PACK_BASE)
+  --uid <uid>           UID for sandbox user (default: current UID)
+  --gid <gid>           GID for sandbox user (default: current GID)
+  --cpus <n>            vCPUs for the machine
+  --mem <mib>           Memory in MiB for the machine
+  -h, --help            Show this help message
+EOF
+}
+
+cmd_pack() {
+    local output_base=""
+    local uid
+    local gid
+    uid="$(id -u)"
+    gid="$(id -g)"
+    local cpus=""
+    local mem=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -H|--harness)
+                load_harness "$2"
+                shift 2
+                ;;
+            -o|--output)
+                output_base="${2%.smolmachine}"
+                shift 2
+                ;;
+            --uid)
+                uid="$2"
+                shift 2
+                ;;
+            --gid)
+                gid="$2"
+                shift 2
+                ;;
+            --cpus)
+                cpus="$2"
+                shift 2
+                ;;
+            --mem|--memory)
+                mem="$2"
+                shift 2
+                ;;
+            -h|--help)
+                pack_usage
+                return 0
+                ;;
+            --)
+                shift
+                break
+                ;;
+            -*)
+                echo "Unknown option: $1" >&2
+                pack_usage >&2
+                return 1
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    [[ -z "$output_base" ]] && output_base="$PACK_BASE"
+
+    local login_cmd=("${HARNESS_LOGIN_CMD[@]}")
+    if [[ $# -gt 0 ]]; then
+        login_cmd=("$@")
+    fi
+
+    local builder_name="${HARNESS}-pack-builder-$(random_id)"
+    local image_tag="agent-sandbox-${HARNESS}:${builder_name}"
+    mkdir -p "$(dirname "$output_base")"
+
+    local create_args=(
+        machine create
+        --name "$builder_name"
+        --image -
+        --net
+        -w /workspace
+        -u sandbox
+    )
+    [[ -n "$cpus" ]] && create_args+=(--cpus "$cpus")
+    [[ -n "$mem" ]] && create_args+=(--mem "$mem")
+
+    cleanup_pack() {
+        smolvm machine delete --name "$builder_name" -f >/dev/null 2>&1 || true
+        docker rmi "$image_tag" >/dev/null 2>&1 || true
+    }
+    trap cleanup_pack EXIT
+
+    echo "==> Building embedded Dockerfile for harness '$HARNESS' ($image_tag)..."
+    emit_dockerfile "$HARNESS" | docker build \
+        --build-arg "UID=$uid" \
+        --build-arg "GID=$gid" \
+        -t "$image_tag" \
+        -
+
+    echo "==> Piping docker save archive to smolvm..."
+    docker save "$image_tag" | smolvm "${create_args[@]}"
+
+    if [[ ${#login_cmd[@]} -gt 0 ]]; then
+        echo "==> Starting builder machine '$builder_name'..."
+        smolvm machine start --name "$builder_name"
+
+        echo "==> Launching '${login_cmd[*]}' for interactive login..."
+        echo "    (Exit once authentication is complete to stop and pack the machine.)"
+        smolvm machine exec -it --name "$builder_name" -w /workspace -u sandbox -- "${login_cmd[@]}" || true
+
+        echo "==> Stopping builder machine..."
+        smolvm machine stop --name "$builder_name"
+    else
+        echo "==> No interactive login required for harness '$HARNESS'; skipping login step."
+    fi
+
+    rm -f "$output_base" "${output_base}.smolmachine"
+    echo "==> Packing machine to ${output_base}.smolmachine..."
+    smolvm pack create --from-vm "$builder_name" -o "$output_base"
+
+    echo "==> Packed machine ready at: ${output_base}.smolmachine"
+}
+
+run_usage() {
+    cat <<EOF
+Usage: $(basename "$0") run [options] [-- <command...>]
+
+Options:
+  -H, --harness <name>      Harness to run (default: $HARNESS)
+  -w, --workspace <dir>     Host directory to mount RW at /workspace (default: \$PWD)
+  --pack <path>             Path to .smolmachine file (default: $PACK_FILE)
+  --secret <name=env>       Bind a host env var secret (--secret-env, repeatable)
+  --secret-env <name=env>   Bind a host env var secret (repeatable)
+  --secret-file <name=path> Bind a host file secret (repeatable)
+  --credential <spec>       Bind an HTTPS credential NAME=ENV_VAR@HOST (repeatable)
+  --cpus <n>                vCPUs for the machine
+  --mem <mib>               Memory in MiB for the machine
+  -h, --help                Show this help message
+EOF
+}
+
+cmd_run() {
+    local workspace="$PWD"
+    local pack_file=""
+    local cpus=""
+    local mem=""
+    local extra_secret_args=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -H|--harness)
+                load_harness "$2"
+                shift 2
+                ;;
+            -w|--workspace)
+                workspace="$2"
+                shift 2
+                ;;
+            --pack)
+                pack_file="$2"
+                shift 2
+                ;;
+            --secret|--secret-env)
+                if [[ "$2" == *=* ]]; then
+                    extra_secret_args+=(--secret-env "$2")
+                else
+                    extra_secret_args+=(--secret-env "$2=$2")
+                fi
+                shift 2
+                ;;
+            --secret-file)
+                extra_secret_args+=(--secret-file "$2")
+                shift 2
+                ;;
+            --credential)
+                extra_secret_args+=(--credential "$2")
+                shift 2
+                ;;
+            --cpus)
+                cpus="$2"
+                shift 2
+                ;;
+            --mem|--memory)
+                mem="$2"
+                shift 2
+                ;;
+            -h|--help)
+                run_usage
+                return 0
+                ;;
+            --)
+                shift
+                break
+                ;;
+            -*)
+                echo "Unknown option: $1" >&2
+                run_usage >&2
+                return 1
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    [[ -z "$pack_file" ]] && pack_file="$PACK_FILE"
+
+    if [[ ! -f "$pack_file" ]]; then
+        echo "Error: Packed machine not found at $pack_file" >&2
+        echo "Run '$(basename "$0") pack --harness $HARNESS' first." >&2
+        return 1
+    fi
+
+    workspace="$(cd "$workspace" && pwd)"
+
+    local cmd=("${HARNESS_RUN_CMD[@]}")
+    if [[ $# -gt 0 ]]; then
+        cmd=("$@")
+    fi
+
+    local run_args=(
+        machine run
+        -it
+        --from "$pack_file"
+        -v "$workspace:/workspace:rw"
+        --net
+        -w /workspace
+        -u sandbox
+    )
+    [[ -n "$cpus" ]] && run_args+=(--cpus "$cpus")
+    [[ -n "$mem" ]] && run_args+=(--mem "$mem")
+    append_harness_secret_args run_args
+    run_args+=("${extra_secret_args[@]}")
+
+    echo "==> Running ephemeral '$HARNESS' machine with $workspace mounted RW at /workspace..."
+    smolvm "${run_args[@]}" -- "${cmd[@]}"
+}
+
+cow_usage() {
+    cat <<EOF
+Usage: $(basename "$0") cow [options] [-- <command...>]
+
+Options:
+  -H, --harness <name>      Harness to run (default: $HARNESS)
+  -w, --workspace <dir>     Git repository directory (default: \$PWD)
+  -b, --branch <name>       Branch name for the new worktree (default: <harness>/<timestamp>-<id>)
+  --base <ref>              Git ref to base the new worktree branch on (default: HEAD)
+  --worktree-dir <dir>      Directory for the new worktree (default: $WORKTREES_DIR/<repo>-<branch>)
+  --copy-to <dir>           Optional directory to copy the resulting workspace files into after exit
+  --pack <path>             Path to .smolmachine file (default: $PACK_FILE)
+  --secret <name=env>       Bind a host env var secret (--secret-env, repeatable)
+  --secret-env <name=env>   Bind a host env var secret (repeatable)
+  --secret-file <name=path> Bind a host file secret (repeatable)
+  --credential <spec>       Bind an HTTPS credential NAME=ENV_VAR@HOST (repeatable)
+  --cpus <n>                vCPUs for the machine
+  --mem <mib>               Memory in MiB for the machine
+  -h, --help                Show this help message
+EOF
+}
+
+cmd_cow() {
+    local workspace="$PWD"
+    local branch_name=""
+    local base_ref="HEAD"
+    local worktree_dir=""
+    local copy_to=""
+    local pack_file=""
+    local cpus=""
+    local mem=""
+    local extra_secret_args=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -H|--harness)
+                load_harness "$2"
+                shift 2
+                ;;
+            -w|--workspace)
+                workspace="$2"
+                shift 2
+                ;;
+            -b|--branch)
+                branch_name="$2"
+                shift 2
+                ;;
+            --base)
+                base_ref="$2"
+                shift 2
+                ;;
+            --worktree-dir)
+                worktree_dir="$2"
+                shift 2
+                ;;
+            --copy-to)
+                copy_to="$2"
+                shift 2
+                ;;
+            --pack)
+                pack_file="$2"
+                shift 2
+                ;;
+            --secret|--secret-env)
+                if [[ "$2" == *=* ]]; then
+                    extra_secret_args+=(--secret-env "$2")
+                else
+                    extra_secret_args+=(--secret-env "$2=$2")
+                fi
+                shift 2
+                ;;
+            --secret-file)
+                extra_secret_args+=(--secret-file "$2")
+                shift 2
+                ;;
+            --credential)
+                extra_secret_args+=(--credential "$2")
+                shift 2
+                ;;
+            --cpus)
+                cpus="$2"
+                shift 2
+                ;;
+            --mem|--memory)
+                mem="$2"
+                shift 2
+                ;;
+            -h|--help)
+                cow_usage
+                return 0
+                ;;
+            --)
+                shift
+                break
+                ;;
+            -*)
+                echo "Unknown option: $1" >&2
+                cow_usage >&2
+                return 1
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    [[ -z "$pack_file" ]] && pack_file="$PACK_FILE"
+
+    if [[ ! -f "$pack_file" ]]; then
+        echo "Error: Packed machine not found at $pack_file" >&2
+        echo "Run '$(basename "$0") pack --harness $HARNESS' first." >&2
+        return 1
+    fi
+
+    local repo_root
+    if ! repo_root="$(git -C "$workspace" rev-parse --show-toplevel 2>/dev/null)"; then
+        echo "Error: $workspace is not inside a git repository." >&2
+        return 1
+    fi
+
+    local short_id
+    short_id="$(random_id)"
+    [[ -z "$branch_name" ]] && branch_name="${HARNESS}/$(date +%Y%m%d-%H%M%S)-$short_id"
+
+    if [[ -z "$worktree_dir" ]]; then
+        mkdir -p "$WORKTREES_DIR"
+        local repo_name
+        repo_name="$(basename "$repo_root")"
+        worktree_dir="$WORKTREES_DIR/${repo_name}-$(slugify "$branch_name")"
+    fi
+
+    if [[ -e "$worktree_dir" ]]; then
+        echo "Error: Worktree path already exists: $worktree_dir" >&2
+        return 1
+    fi
+
+    echo "==> Creating git worktree at $worktree_dir (branch: $branch_name)..."
+    if git -C "$repo_root" rev-parse --verify "refs/heads/$branch_name" >/dev/null 2>&1; then
+        git -C "$repo_root" worktree add "$worktree_dir" "$branch_name"
+    else
+        git -C "$repo_root" worktree add -b "$branch_name" "$worktree_dir" "$base_ref"
+    fi
+    worktree_dir="$(cd "$worktree_dir" && pwd)"
+
+    # Preserve the .git worktree pointer file in case the guest modifies or removes it
+    local dot_git_content=""
+    if [[ -f "$worktree_dir/.git" ]]; then
+        dot_git_content="$(cat "$worktree_dir/.git")"
+    fi
+
+    local cmd=("${HARNESS_RUN_CMD[@]}")
+    if [[ $# -gt 0 ]]; then
+        cmd=("$@")
+    fi
+
+    local run_args=(
+        machine run
+        -it
+        --from "$pack_file"
+        -v "$worktree_dir:/workspace:staged"
+        --net
+        -w /workspace
+        -u sandbox
+    )
+    [[ -n "$cpus" ]] && run_args+=(--cpus "$cpus")
+    [[ -n "$mem" ]] && run_args+=(--mem "$mem")
+    append_harness_secret_args run_args
+    run_args+=("${extra_secret_args[@]}")
+
+    restore_dot_git() {
+        if [[ -n "$dot_git_content" ]]; then
+            printf '%s\n' "$dot_git_content" >"$worktree_dir/.git"
+        fi
+    }
+    trap restore_dot_git EXIT
+
+    echo "==> Running ephemeral '$HARNESS' machine with staged CoW mount from $worktree_dir..."
+    local rc=0
+    smolvm "${run_args[@]}" -- "${cmd[@]}" || rc=$?
+
+    trap - EXIT
+    restore_dot_git
+
+    if [[ -n "$copy_to" ]]; then
+        echo "==> Copying files from $worktree_dir to $copy_to..."
+        mkdir -p "$copy_to"
+        tar -C "$worktree_dir" --exclude='.git' -cf - . | tar -C "$copy_to" -xf -
+    fi
+
+    echo ""
+    echo "==> CoW session complete!"
+    echo "    Worktree path : $worktree_dir"
+    echo "    Git branch    : $branch_name"
+    echo "    Inspect diff  : git -C \"$worktree_dir\" status"
+    echo "    Remove later  : git -C \"$repo_root\" worktree remove \"$worktree_dir\""
+    return "$rc"
+}
+
+main() {
+    load_harness "$DEFAULT_HARNESS"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -H|--harness)
+                load_harness "$2"
+                shift 2
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    local subcommand="${1:-}"
+    if [[ -z "$subcommand" ]]; then
+        usage >&2
+        return 1
+    fi
+    shift
+
+    case "$subcommand" in
+        pack)
+            cmd_pack "$@"
+            ;;
+        run)
+            cmd_run "$@"
+            ;;
+        cow)
+            cmd_cow "$@"
+            ;;
+        harnesses|list-harnesses)
+            cmd_harnesses "$@"
+            ;;
+        -h|--help|help)
+            usage
+            ;;
+        *)
+            echo "Unknown command: $subcommand" >&2
+            usage >&2
+            return 1
+            ;;
+    esac
+}
+
+main "$@"
