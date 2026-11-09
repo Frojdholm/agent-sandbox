@@ -4,6 +4,7 @@ Usage: $(basename "$0") cow [options] [-- <command...>]
 
 Options:
   -H, --harness <name>      Harness to run (default: $HARNESS)
+  -n, --name <name>         Persistent machine name (default: <repo>-<branch>)
   -w, --workspace <dir>     Git repository directory (default: \$PWD)
   -b, --branch <name>       Branch name for the new worktree (default: <harness>/<timestamp>-<id>)
   --base <ref>              Git ref to base the new worktree branch on (default: HEAD)
@@ -22,6 +23,7 @@ EOF
 
 cmd_cow() {
     local workspace="$PWD"
+    local machine_name=""
     local branch_name=""
     local base_ref="HEAD"
     local worktree_dir=""
@@ -35,6 +37,10 @@ cmd_cow() {
         case "$1" in
             -H|--harness)
                 load_harness "$2"
+                shift 2
+                ;;
+            -n|--name)
+                machine_name="$2"
                 shift 2
                 ;;
             -w|--workspace)
@@ -122,23 +128,31 @@ cmd_cow() {
     short_id="$(random_id)"
     [[ -z "$branch_name" ]] && branch_name="${HARNESS}/$(date +%Y%m%d-%H%M%S)-$short_id"
 
+    local repo_name
+    repo_name="$(basename "$repo_root")"
+    local default_slug="${repo_name}-$(slugify "$branch_name")"
+
+    [[ -z "$machine_name" ]] && machine_name="$default_slug"
+
     if [[ -z "$worktree_dir" ]]; then
         mkdir -p "$WORKTREES_DIR"
-        local repo_name
-        repo_name="$(basename "$repo_root")"
-        worktree_dir="$WORKTREES_DIR/${repo_name}-$(slugify "$branch_name")"
+        worktree_dir="$WORKTREES_DIR/$default_slug"
     fi
 
     if [[ -e "$worktree_dir" ]]; then
-        echo "Error: Worktree path already exists: $worktree_dir" >&2
-        return 1
-    fi
-
-    echo "==> Creating git worktree at $worktree_dir (branch: $branch_name)..."
-    if git -C "$repo_root" rev-parse --verify "refs/heads/$branch_name" >/dev/null 2>&1; then
-        git -C "$repo_root" worktree add "$worktree_dir" "$branch_name"
+        if [[ -e "$worktree_dir/.git" ]]; then
+            echo "==> Reusing existing git worktree at $worktree_dir..."
+        else
+            echo "Error: Worktree path already exists and is not a git worktree: $worktree_dir" >&2
+            return 1
+        fi
     else
-        git -C "$repo_root" worktree add -b "$branch_name" "$worktree_dir" "$base_ref"
+        echo "==> Creating git worktree at $worktree_dir (branch: $branch_name)..."
+        if git -C "$repo_root" rev-parse --verify "refs/heads/$branch_name" >/dev/null 2>&1; then
+            git -C "$repo_root" worktree add "$worktree_dir" "$branch_name"
+        else
+            git -C "$repo_root" worktree add -b "$branch_name" "$worktree_dir" "$base_ref"
+        fi
     fi
     worktree_dir="$(cd "$worktree_dir" && pwd)"
 
@@ -153,33 +167,50 @@ cmd_cow() {
         cmd=("$@")
     fi
 
-    local run_args=(
-        machine run
-        -it
-        --from "$pack_file"
-        -v "$worktree_dir:/workspace:staged"
-        --net
-        -w /workspace
-        -u sandbox
-    )
-    [[ -n "$cpus" ]] && run_args+=(--cpus "$cpus")
-    [[ -n "$mem" ]] && run_args+=(--mem "$mem")
-    append_harness_secret_args run_args
-    run_args+=("${extra_secret_args[@]}")
-
-    restore_dot_git() {
+    local machine_started=0
+    cleanup_cow() {
+        if [[ "$machine_started" -eq 1 ]]; then
+            echo "==> Stopping machine '$machine_name'..."
+            smolvm machine stop --name "$machine_name" || true
+            machine_started=0
+        fi
         if [[ -n "$dot_git_content" ]]; then
             printf '%s\n' "$dot_git_content" >"$worktree_dir/.git"
         fi
     }
-    trap restore_dot_git EXIT
+    trap cleanup_cow EXIT
 
-    echo "==> Running ephemeral '$HARNESS' machine with staged CoW mount from $worktree_dir..."
+    if smolvm machine status --name "$machine_name" >/dev/null 2>&1; then
+        echo "==> Reusing existing persistent machine '$machine_name'..."
+    else
+        local create_args=(
+            machine create
+            --name "$machine_name"
+            --from "$pack_file"
+            -v "$worktree_dir:/workspace:staged"
+            --net
+            -w /workspace
+            -u sandbox
+        )
+        [[ -n "$cpus" ]] && create_args+=(--cpus "$cpus")
+        [[ -n "$mem" ]] && create_args+=(--mem "$mem")
+        append_harness_secret_args create_args
+        create_args+=("${extra_secret_args[@]}")
+
+        echo "==> Creating persistent '$HARNESS' machine '$machine_name' with staged CoW mount from $worktree_dir..."
+        smolvm "${create_args[@]}"
+    fi
+
+    echo "==> Starting machine '$machine_name'..."
+    smolvm machine start --name "$machine_name"
+    machine_started=1
+
+    echo "==> Executing '${cmd[*]}' in machine '$machine_name'..."
     local rc=0
-    smolvm "${run_args[@]}" -- "${cmd[@]}" || rc=$?
+    smolvm machine exec -it --name "$machine_name" -w /workspace -u sandbox -- "${cmd[@]}" || rc=$?
 
     trap - EXIT
-    restore_dot_git
+    cleanup_cow
 
     if [[ -n "$copy_to" ]]; then
         echo "==> Copying files from $worktree_dir to $copy_to..."
@@ -189,9 +220,10 @@ cmd_cow() {
 
     echo ""
     echo "==> CoW session complete!"
+    echo "    Machine name  : $machine_name"
     echo "    Worktree path : $worktree_dir"
     echo "    Git branch    : $branch_name"
     echo "    Inspect diff  : git -C \"$worktree_dir\" status"
-    echo "    Remove later  : git -C \"$repo_root\" worktree remove \"$worktree_dir\""
+    echo "    Remove later  : smolvm machine delete --name \"$machine_name\" -f && git -C \"$repo_root\" worktree remove \"$worktree_dir\""
     return "$rc"
 }
