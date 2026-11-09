@@ -117,6 +117,8 @@ cmd_pack() {
         smolvm machine stop --name "$builder_name"
     else
         echo "==> No interactive login required for harness '$HARNESS'; skipping login step."
+        smolvm machine start --name "$builder_name"
+        smolvm machine stop --name "$builder_name"
     fi
 
     rm -f "$output_base" "${output_base}.smolmachine"
