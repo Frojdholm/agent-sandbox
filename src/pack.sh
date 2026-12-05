@@ -90,10 +90,12 @@ cmd_pack() {
     [[ -n "$mem" ]] && create_args+=(--mem "$mem")
 
     cleanup_pack() {
-        smolvm machine delete --name "$builder_name" -f >/dev/null 2>&1 || true
-        docker rmi "$image_tag" >/dev/null 2>&1 || true
+        local bname="${1:-}"
+        local itag="${2:-}"
+        [[ -n "$bname" ]] && smolvm machine delete --name "$bname" -f >/dev/null 2>&1 || true
+        [[ -n "$itag" ]] && docker rmi "$itag" >/dev/null 2>&1 || true
     }
-    trap cleanup_pack EXIT
+    trap "cleanup_pack $(printf '%q %q' "$builder_name" "$image_tag")" EXIT
 
     echo "==> Building embedded Dockerfile for harness '$HARNESS' ($image_tag)..."
     emit_dockerfile "$HARNESS" | docker build \
@@ -124,6 +126,9 @@ cmd_pack() {
     rm -f "$output_base" "${output_base}.smolmachine"
     echo "==> Packing machine to ${output_base}.smolmachine..."
     smolvm pack create --from-vm "$builder_name" -o "$output_base"
+
+    trap - EXIT
+    cleanup_pack "$builder_name" "$image_tag"
 
     echo "==> Packed machine ready at: ${output_base}.smolmachine"
 }
